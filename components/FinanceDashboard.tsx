@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { supabase } from '../services/supabase';
 import { Transaction } from '../types';
-import { DollarSign, TrendingUp, TrendingDown, Plus, Mic, ChevronLeft, ChevronRight, Search, Edit2, Trash2, PieChart, Wallet, Clock, Loader2, X, Save, BarChart3, Calendar, Copy, CheckCircle, Minus, Tag, MinusCircle, Share2, MessageCircle, Download, Clipboard, FileImage, Filter, SortAsc, SortDesc, ArrowUpDown, Undo2, AlertTriangle, Check, Layers, CheckSquare, Square, Eye, EyeOff } from 'lucide-react';
+import { DollarSign, TrendingUp, TrendingDown, Plus, Mic, ChevronLeft, ChevronRight, Search, Edit2, Trash2, PieChart, Wallet, Clock, Loader2, X, Save, BarChart3, Calendar, Copy, CheckCircle, Minus, Tag, MinusCircle, Share2, MessageCircle, Download, Clipboard, FileImage, Filter, SortAsc, SortDesc, ArrowUpDown, Undo2, AlertTriangle, Check, Layers, CheckSquare, Square, Eye, EyeOff, Repeat, Pause, Play } from 'lucide-react';
 import { AudioRecorder } from './AudioRecorder';
 import html2canvas from 'html2canvas';
 
@@ -16,6 +16,27 @@ interface Category {
 }
 
 type TabView = 'transactions' | 'analytics';
+
+interface RecurringTemplate {
+    id: string;
+    description: string;
+    amount: number;
+    type: 'income' | 'expense';
+    category: string;
+    paymentMethod: string;
+    dayOfMonth: number;
+    startMonth: string;
+    active: boolean;
+}
+
+interface ReplicationItem {
+    source: Transaction;
+    selected: boolean;
+    exists: boolean; // já existe um lançamento igual no mês atual
+    amount: string;
+    day: number;
+    makeFixed: boolean;
+}
 type SortOption = 'date' | 'alpha' | 'amount';
 type FilterStatus = 'all' | 'paid' | 'pending';
 
@@ -69,8 +90,14 @@ export const FinanceDashboard: React.FC<FinanceDashboardProps> = ({ session, dem
     
     // Replication States
     const [showReplicationModal, setShowReplicationModal] = useState(false);
-    const [replicationCandidates, setReplicationCandidates] = useState<Transaction[]>([]);
-    const [selectedReplicationIds, setSelectedReplicationIds] = useState<string[]>([]);
+    const [replicationItems, setReplicationItems] = useState<ReplicationItem[]>([]);
+    const [replicationTab, setReplicationTab] = useState<'expense' | 'income'>('expense');
+
+    // Lançamentos fixos
+    const [recurrings, setRecurrings] = useState<RecurringTemplate[]>([]);
+    const [showRecurringManager, setShowRecurringManager] = useState(false);
+    const [recurringDeleteId, setRecurringDeleteId] = useState<string | null>(null);
+    const [isRecurring, setIsRecurring] = useState(false);
     const [isReplicating, setIsReplicating] = useState(false);
 
     const [showVoiceRecorder, setShowVoiceRecorder] = useState(false);
@@ -223,6 +250,7 @@ export const FinanceDashboard: React.FC<FinanceDashboardProps> = ({ session, dem
                     category: t.category,
                     paymentMethod: t.payment_method || 'Outros',
                     installmentsInfo: t.installments_info, 
+                    recurringId: t.recurring_id || undefined,
                     date: t.date,
                     createdAt: t.created_at
                 })));
@@ -230,99 +258,189 @@ export const FinanceDashboard: React.FC<FinanceDashboardProps> = ({ session, dem
         } catch (error) { console.error(error); } finally { setIsLoading(false); }
     };
 
-    // --- REPLICATION LOGIC ---
-    const handlePrepareReplication = () => {
-        const prevDate = new Date(selectedDate);
-        prevDate.setMonth(prevDate.getMonth() - 1);
-        
-        const targetMonth = prevDate.getMonth();
-        const targetYear = prevDate.getFullYear();
+    // --- LANÇAMENTOS FIXOS (RECORRENTES) ---
+    const monthKey = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+    const daysInMonthOf = (d: Date) => new Date(d.getFullYear(), d.getMonth() + 1, 0).getDate();
+    const normalize = (s: string) => (s || '').trim().toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '');
 
-        const expensesToCopy = transactions.filter(t => {
-            const tDate = new Date(t.date + 'T12:00:00');
-            return (
-                tDate.getMonth() === targetMonth &&
-                tDate.getFullYear() === targetYear &&
-                t.type === 'expense' && 
-                !t.installmentsInfo 
-            );
+    const fetchRecurrings = async () => {
+        if (demoMode) return;
+        const { data, error } = await supabase.from('recurring_transactions').select('*').order('type').order('day_of_month');
+        if (error) { console.error(error); return; }
+        setRecurrings((data || []).map((r: any) => ({
+            id: r.id, description: r.description, amount: Number(r.amount), type: r.type,
+            category: r.category || 'Geral', paymentMethod: r.payment_method || 'Outros',
+            dayOfMonth: r.day_of_month, startMonth: r.start_month, active: r.active
+        })));
+    };
+
+    // Ao abrir um mês, gera os fixos dele (uma vez só por mês; o banco garante)
+    useEffect(() => {
+        if (demoMode || !session) return;
+        (async () => {
+            const { data, error } = await supabase.rpc('generate_recurring', { p_month: monthKey(selectedDate) });
+            if (error) { console.error('Erro ao gerar fixos', error); return; }
+            if (Number(data) > 0) fetchTransactions();
+        })();
+    }, [monthKey(selectedDate), demoMode]);
+
+    useEffect(() => { fetchRecurrings(); }, [demoMode]);
+
+    // Cria o modelo fixo e já lança o mês informado (com o status escolhido)
+    const createRecurringWithEntry = async (entry: { description: string; amount: number; type: 'income' | 'expense'; status: 'paid' | 'pending'; category: string; paymentMethod: string; date: string }) => {
+        const [y, m, d] = entry.date.split('-').map(Number);
+        const month = `${y}-${String(m).padStart(2, '0')}`;
+        const { data: rec, error: recError } = await supabase.from('recurring_transactions').insert({
+            user_id: session.user.id,
+            description: entry.description,
+            amount: entry.amount,
+            type: entry.type,
+            category: entry.category,
+            payment_method: entry.paymentMethod,
+            day_of_month: d,
+            start_month: month,
+            created_at: Date.now()
+        }).select().single();
+        if (recError || !rec) throw recError || new Error('Falha ao criar fixo');
+        const { error: genError } = await supabase.from('recurring_generated').insert({ recurring_id: rec.id, month, user_id: session.user.id });
+        if (genError) throw genError;
+        const { error: txError } = await supabase.from('transactions').insert({
+            user_id: session.user.id,
+            description: entry.description,
+            amount: entry.amount,
+            type: entry.type,
+            status: entry.status,
+            category: entry.category,
+            payment_method: entry.paymentMethod,
+            date: entry.date,
+            created_at: Date.now(),
+            recurring_id: rec.id
         });
+        if (txError) throw txError;
+    };
 
-        if (expensesToCopy.length === 0) {
-            showToast(`Nenhuma despesa elegível encontrada em ${prevDate.toLocaleDateString('pt-BR', { month: 'long' })}.`, 'error');
+    const updateRecurring = async (id: string, patch: Record<string, any>) => {
+        setRecurrings(prev => prev.map(r => r.id === id ? { ...r, ...(patch.amount !== undefined ? { amount: Number(patch.amount) } : {}), ...(patch.description !== undefined ? { description: patch.description } : {}), ...(patch.day_of_month !== undefined ? { dayOfMonth: patch.day_of_month } : {}), ...(patch.active !== undefined ? { active: patch.active } : {}) } : r));
+        const { error } = await supabase.from('recurring_transactions').update(patch).eq('id', id);
+        if (error) { console.error(error); showToast('Erro ao salvar o fixo.', 'error'); fetchRecurrings(); }
+    };
+
+    const deleteRecurring = async (id: string) => {
+        const { error } = await supabase.from('recurring_transactions').delete().eq('id', id);
+        if (error) { console.error(error); showToast('Erro ao excluir o fixo.', 'error'); return; }
+        setRecurrings(prev => prev.filter(r => r.id !== id));
+        setRecurringDeleteId(null);
+        fetchTransactions();
+        showToast('Fixo excluído. Os lançamentos já feitos continuam no histórico.');
+    };
+
+    // --- TRAZER DO MÊS ANTERIOR ---
+    const handlePrepareReplication = () => {
+        const prevDate = new Date(selectedDate.getFullYear(), selectedDate.getMonth() - 1, 1);
+        const prevKey = monthKey(prevDate);
+        const currentKey = monthKey(selectedDate);
+
+        const currentKeys = new Set(
+            transactions.filter(t => (t.date || '').startsWith(currentKey)).map(t => `${t.type}|${normalize(t.description)}`)
+        );
+
+        const candidates = transactions.filter(t =>
+            (t.date || '').startsWith(prevKey) && !t.installmentsInfo && !t.recurringId
+        );
+
+        if (candidates.length === 0) {
+            showToast(`Nada para trazer de ${prevDate.toLocaleDateString('pt-BR', { month: 'long' })}.`, 'error');
             return;
         }
 
-        setReplicationCandidates(expensesToCopy);
-        setSelectedReplicationIds(expensesToCopy.map(t => t.id)); 
-        setShowReplicationModal(true);
-    };
-
-    const toggleReplicationSelection = (id: string) => {
-        setSelectedReplicationIds(prev => 
-            prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]
-        );
-    };
-
-    const toggleAllReplication = () => {
-        if (selectedReplicationIds.length === replicationCandidates.length) {
-            setSelectedReplicationIds([]); // Deselect all
-        } else {
-            setSelectedReplicationIds(replicationCandidates.map(t => t.id)); // Select all
-        }
-    };
-
-    const confirmReplication = async () => {
-        if (selectedReplicationIds.length === 0) return;
-        
-        setIsReplicating(true);
-        try {
-            const currentYear = selectedDate.getFullYear();
-            const currentMonth = selectedDate.getMonth();
-            const daysInCurrentMonth = new Date(currentYear, currentMonth + 1, 0).getDate();
-
-            const itemsToCopy = replicationCandidates.filter(t => selectedReplicationIds.includes(t.id));
-
-            const newTransactionsPayload = itemsToCopy.map(t => {
-                const originalDate = new Date(t.date + 'T12:00:00');
-                const newDay = Math.min(originalDate.getDate(), daysInCurrentMonth);
-                const newDateStr = `${currentYear}-${String(currentMonth + 1).padStart(2, '0')}-${String(newDay).padStart(2, '0')}`;
-
+        const items: ReplicationItem[] = candidates
+            .sort((a, b) => a.date.localeCompare(b.date))
+            .map(t => {
+                const exists = currentKeys.has(`${t.type}|${normalize(t.description)}`);
                 return {
-                    user_id: session.user.id,
-                    description: t.description,
-                    amount: t.amount,
-                    type: 'expense',
-                    status: 'pending', 
-                    category: t.category,
-                    payment_method: t.paymentMethod,
-                    date: newDateStr,
-                    created_at: Date.now()
+                    source: t,
+                    selected: !exists,
+                    exists,
+                    amount: String(t.amount),
+                    day: Number(t.date.slice(8, 10)) || 1,
+                    makeFixed: false
                 };
             });
 
-            if (!demoMode) {
-                const { error } = await supabase.from('transactions').insert(newTransactionsPayload);
-                if (error) throw error;
-                await fetchTransactions();
+        setReplicationItems(items);
+        const hasExpense = items.some(i => i.source.type === 'expense');
+        setReplicationTab(hasExpense ? 'expense' : 'income');
+        setShowReplicationModal(true);
+    };
+
+    const updateReplicationItem = (id: string, patch: Partial<ReplicationItem>) => {
+        setReplicationItems(prev => prev.map(i => i.source.id === id ? { ...i, ...patch } : i));
+    };
+
+    const toggleAllReplication = () => {
+        const tabItems = replicationItems.filter(i => i.source.type === replicationTab);
+        const allSelected = tabItems.every(i => i.selected);
+        setReplicationItems(prev => prev.map(i => i.source.type === replicationTab ? { ...i, selected: !allSelected } : i));
+    };
+
+    const confirmReplication = async () => {
+        const chosen = replicationItems.filter(i => i.selected);
+        if (chosen.length === 0) return;
+
+        const invalid = chosen.find(i => !(Number(String(i.amount).replace(',', '.')) > 0));
+        if (invalid) { showToast(`Valor inválido em "${invalid.source.description}".`, 'error'); return; }
+
+        setIsReplicating(true);
+        try {
+            const y = selectedDate.getFullYear();
+            const m = selectedDate.getMonth() + 1;
+            const lastDay = daysInMonthOf(selectedDate);
+            const build = (i: ReplicationItem) => ({
+                description: i.source.description,
+                amount: Number(String(i.amount).replace(',', '.')),
+                type: i.source.type,
+                status: 'pending' as const,
+                category: i.source.category || 'Geral',
+                paymentMethod: i.source.paymentMethod || 'Outros',
+                date: `${y}-${String(m).padStart(2, '0')}-${String(Math.min(Math.max(1, i.day || 1), lastDay)).padStart(2, '0')}`
+            });
+
+            if (demoMode) {
+                const newDemo = chosen.map((i, idx) => {
+                    const e = build(i);
+                    return { id: `new-demo-${Date.now()}-${idx}`, ...e, createdAt: Date.now() } as Transaction;
+                });
+                setTransactions(prev => [...newDemo, ...prev]);
             } else {
-                 // Demo Mode Replication
-                 const newDemoTrans = newTransactionsPayload.map((t, idx) => ({
-                    ...t,
-                    id: `new-demo-${Date.now()}-${idx}`,
-                    category: t.category || 'Geral',
-                    paymentMethod: t.payment_method || 'Outros',
-                    installmentsInfo: undefined
-                 } as Transaction));
-                 setTransactions(prev => [...newDemoTrans, ...prev]);
+                const simple = chosen.filter(i => !i.makeFixed).map(build);
+                if (simple.length > 0) {
+                    const { error } = await supabase.from('transactions').insert(simple.map(e => ({
+                        user_id: session.user.id,
+                        description: e.description,
+                        amount: e.amount,
+                        type: e.type,
+                        status: e.status,
+                        category: e.category,
+                        payment_method: e.paymentMethod,
+                        date: e.date,
+                        created_at: Date.now()
+                    })));
+                    if (error) throw error;
+                }
+                for (const i of chosen.filter(i => i.makeFixed)) {
+                    await createRecurringWithEntry(build(i));
+                }
+                await fetchTransactions();
+                await fetchRecurrings();
             }
 
             setShowReplicationModal(false);
-            showToast(`${newTransactionsPayload.length} despesas replicadas com sucesso!`);
-            
+            const fixedCount = chosen.filter(i => i.makeFixed).length;
+            showToast(`${chosen.length} lançamento(s) trazido(s)${fixedCount ? `, ${fixedCount} agora fixo(s)` : ''}.`);
         } catch (e) {
             console.error(e);
-            showToast("Erro ao replicar despesas.", "error");
+            showToast('Erro ao trazer os lançamentos. Nada foi duplicado; tente de novo.', 'error');
+            if (!demoMode) fetchTransactions();
         } finally {
             setIsReplicating(false);
         }
@@ -400,27 +518,38 @@ export const FinanceDashboard: React.FC<FinanceDashboardProps> = ({ session, dem
 
             if (isInstallment && !editingTransactionId && formData.type === 'expense') {
                 const [y, m, d] = (formData.date || new Date().toISOString().split('T')[0]).split('-').map(Number);
+                const rows = [];
                 for (let i = 0; i < installmentsCount; i++) {
-                    const dateObj = new Date(y, (m - 1) + i, d);
+                    // Parcela no mesmo dia; se o mês for mais curto, usa o último dia (evita pular mês)
+                    const last = new Date(y, (m - 1) + i + 1, 0).getDate();
+                    const dateObj = new Date(y, (m - 1) + i, Math.min(d, last));
                     const iso = `${dateObj.getFullYear()}-${String(dateObj.getMonth() + 1).padStart(2, '0')}-${String(dateObj.getDate()).padStart(2, '0')}`;
-                    
-                    // A primeira parcela assume o status do form (geralmente paga ou pendente), as outras são pendentes (futuras)
-                    const status = i === 0 ? formData.status : 'pending'; 
-
-                    await supabase.from('transactions').insert({
-                        ...base,
-                        date: iso,
-                        description: `${base.description}`, 
-                        installments_info: `${i+1}/${installmentsCount}`,
-                        status: status
-                    });
+                    // A primeira parcela assume o status do form, as outras são pendentes (futuras)
+                    rows.push({ ...base, date: iso, installments_info: `${i+1}/${installmentsCount}`, status: i === 0 ? formData.status : 'pending' });
                 }
+                const { error } = await supabase.from('transactions').insert(rows);
+                if (error) throw error;
                 showToast(`${installmentsCount} parcelas criadas com sucesso!`);
             } else if (editingTransactionId) {
-                await supabase.from('transactions').update({ ...base, date: formData.date }).eq('id', editingTransactionId);
+                const { created_at, ...updateFields } = base;
+                const { error } = await supabase.from('transactions').update({ ...updateFields, date: formData.date }).eq('id', editingTransactionId);
+                if (error) throw error;
                 showToast("Transação atualizada com sucesso!");
+            } else if (isRecurring) {
+                await createRecurringWithEntry({
+                    description: base.description as string,
+                    amount: base.amount,
+                    type: base.type as 'income' | 'expense',
+                    status: base.status as 'paid' | 'pending',
+                    category: base.category,
+                    paymentMethod: base.payment_method,
+                    date: formData.date as string
+                });
+                fetchRecurrings();
+                showToast("Lançamento fixo criado! Ele vai aparecer todo mês como pendente.");
             } else {
-                await supabase.from('transactions').insert({ ...base, date: formData.date });
+                const { error } = await supabase.from('transactions').insert({ ...base, date: formData.date });
+                if (error) throw error;
                 showToast("Transação salva com sucesso!");
             }
             fetchTransactions();
@@ -444,6 +573,7 @@ export const FinanceDashboard: React.FC<FinanceDashboardProps> = ({ session, dem
         });
         setEditingTransactionId(null);
         setIsInstallment(false);
+        setIsRecurring(false);
         setInstallmentsCount(2);
         setShowNewCategoryInput(false);
     };
@@ -536,8 +666,7 @@ export const FinanceDashboard: React.FC<FinanceDashboardProps> = ({ session, dem
     }, [transactions, selectedDate]);
 
     const filteredByPrevMonth = useMemo(() => {
-        const prevDate = new Date(selectedDate);
-        prevDate.setMonth(prevDate.getMonth() - 1);
+        const prevDate = new Date(selectedDate.getFullYear(), selectedDate.getMonth() - 1, 1);
         return transactions.filter(t => {
             const d = new Date(t.date + 'T12:00:00');
             return d.getMonth() === prevDate.getMonth() && d.getFullYear() === prevDate.getFullYear();
@@ -813,12 +942,12 @@ export const FinanceDashboard: React.FC<FinanceDashboardProps> = ({ session, dem
     const DateSelector = () => (
         <div className="flex items-center justify-center mb-8">
             <div className="flex items-center gap-4 bg-white px-6 py-2 rounded-full shadow-sm border border-gray-100 min-w-[300px] justify-between">
-                <button onClick={() => { const d = new Date(selectedDate); d.setMonth(d.getMonth() - 1); setSelectedDate(d); }} className="p-2 text-gray-400 hover:text-gray-900 hover:bg-gray-100 rounded-full transition-colors"><ChevronLeft size={24}/></button>
+                <button onClick={() => setSelectedDate(new Date(selectedDate.getFullYear(), selectedDate.getMonth() - 1, 1))} className="p-2 text-gray-400 hover:text-gray-900 hover:bg-gray-100 rounded-full transition-colors"><ChevronLeft size={24}/></button>
                 <div className="text-center">
                     <div className="text-lg font-bold text-gray-900 capitalize">{selectedDate.toLocaleDateString('pt-BR', { month: 'long', year: 'numeric' })}</div>
                     <div className="text-[10px] text-brand-500 font-bold uppercase tracking-widest mt-0.5">Período Selecionado</div>
                 </div>
-                <button onClick={() => { const d = new Date(selectedDate); d.setMonth(d.getMonth() + 1); setSelectedDate(d); }} className="p-2 text-gray-400 hover:text-gray-900 hover:bg-gray-100 rounded-full transition-colors"><ChevronRight size={24}/></button>
+                <button onClick={() => setSelectedDate(new Date(selectedDate.getFullYear(), selectedDate.getMonth() + 1, 1))} className="p-2 text-gray-400 hover:text-gray-900 hover:bg-gray-100 rounded-full transition-colors"><ChevronRight size={24}/></button>
             </div>
         </div>
     );
@@ -1081,11 +1210,22 @@ export const FinanceDashboard: React.FC<FinanceDashboardProps> = ({ session, dem
                                     <button 
                                         onClick={handlePrepareReplication} 
                                         className="flex items-center justify-center gap-2 p-2.5 md:px-4 md:py-2 bg-indigo-50 text-indigo-700 rounded-xl text-xs font-bold hover:bg-indigo-100 transition-colors shrink-0"
-                                        title="Copiar despesas do mês passado"
+                                        title="Trazer receitas e despesas do mês passado"
                                     >
                                         <Copy size={18} className="md:w-4 md:h-4" />
-                                        <span className="hidden md:inline">Copiar Mês Anterior</span>
+                                        <span className="hidden md:inline">Trazer do Mês Anterior</span>
                                     </button>
+
+                                    {!demoMode && (
+                                        <button
+                                            onClick={() => { fetchRecurrings(); setShowRecurringManager(true); }}
+                                            className="flex items-center justify-center gap-2 p-2.5 md:px-4 md:py-2 bg-emerald-50 text-emerald-700 rounded-xl text-xs font-bold hover:bg-emerald-100 transition-colors shrink-0"
+                                            title="Lançamentos fixos (todo mês)"
+                                        >
+                                            <Repeat size={18} className="md:w-4 md:h-4" />
+                                            <span className="hidden md:inline">Fixos{recurrings.filter(r => r.active).length ? ` (${recurrings.filter(r => r.active).length})` : ''}</span>
+                                        </button>
+                                    )}
                                 </div>
                             </div>
 
@@ -1153,6 +1293,9 @@ export const FinanceDashboard: React.FC<FinanceDashboardProps> = ({ session, dem
                                                     <span className="truncate">{t.description}</span>
                                                     {t.installmentsInfo && (
                                                         <span className="text-[9px] md:text-[10px] bg-gray-100 text-gray-600 px-1.5 py-0.5 rounded font-bold uppercase tracking-wider shrink-0">{t.installmentsInfo}</span>
+                                                    )}
+                                                    {t.recurringId && (
+                                                        <span className="text-[9px] md:text-[10px] bg-emerald-50 text-emerald-700 px-1.5 py-0.5 rounded font-bold uppercase tracking-wider shrink-0 flex items-center gap-1"><Repeat size={10} /> Fixo</span>
                                                     )}
                                                 </div>
                                                 <div className="flex items-center gap-2 text-xs text-gray-500 font-medium truncate">
@@ -1493,75 +1636,193 @@ export const FinanceDashboard: React.FC<FinanceDashboardProps> = ({ session, dem
                 </div>
             )}
             
-            {/* Same Replication Modal ... */}
-            {showReplicationModal && (
+            {/* Trazer do mês anterior */}
+            {showReplicationModal && (() => {
+                const prevLabel = new Date(selectedDate.getFullYear(), selectedDate.getMonth() - 1, 1).toLocaleDateString('pt-BR', { month: 'long' });
+                const curLabel = selectedDate.toLocaleDateString('pt-BR', { month: 'long' });
+                const tabItems = replicationItems.filter(i => i.source.type === replicationTab);
+                const countOf = (type: 'income' | 'expense') => replicationItems.filter(i => i.source.type === type).length;
+                const chosen = replicationItems.filter(i => i.selected);
+                const sumOf = (type: 'income' | 'expense') => chosen.filter(i => i.source.type === type).reduce((acc, i) => acc + (Number(String(i.amount).replace(',', '.')) || 0), 0);
+                const allSelected = tabItems.length > 0 && tabItems.every(i => i.selected);
+                return (
                 <div className="fixed inset-0 z-[60] bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
-                   {/* ... content same as previous ... */}
-                   <div className="bg-white w-full max-w-lg rounded-3xl p-6 shadow-2xl flex flex-col max-h-[85vh] animate-in zoom-in-95">
-                        <div className="flex justify-between items-center mb-4">
+                    <div className="bg-white w-full max-w-2xl rounded-3xl p-5 md:p-6 shadow-2xl flex flex-col max-h-[90vh] animate-in zoom-in-95">
+                        <div className="flex justify-between items-start mb-4">
                             <div>
-                                <h3 className="text-xl font-bold text-gray-900">Copiar do Mês Anterior</h3>
-                                <p className="text-xs text-gray-500">Selecione as despesas para replicar</p>
+                                <h3 className="text-xl font-bold text-gray-900">Trazer de <span className="capitalize">{prevLabel}</span></h3>
+                                <p className="text-xs text-gray-500">Escolha o que repetir em <span className="capitalize">{curLabel}</span>. Ajuste valor e dia antes de confirmar.</p>
                             </div>
                             <button onClick={() => setShowReplicationModal(false)} className="p-2 bg-gray-100 rounded-full text-gray-500 hover:bg-gray-200"><X size={20} /></button>
                         </div>
-                        
-                        <div className="flex justify-between items-center px-1 mb-2">
-                            <button
-                                onClick={toggleAllReplication}
-                                className="flex items-center gap-2 text-sm font-bold text-indigo-600 hover:text-indigo-800 transition-colors"
-                            >
-                                {selectedReplicationIds.length === replicationCandidates.length ? (
-                                    <>
-                                        <CheckSquare size={16} /> Desmarcar Todos
-                                    </>
-                                ) : (
-                                    <>
-                                        <Square size={16} /> Selecionar Todos
-                                    </>
-                                )}
-                            </button>
-                            <span className="text-xs text-gray-400 font-medium">
-                                {selectedReplicationIds.length} de {replicationCandidates.length}
-                            </span>
+
+                        <div className="flex gap-2 mb-3">
+                            {(['expense', 'income'] as const).map(type => (
+                                <button
+                                    key={type}
+                                    onClick={() => setReplicationTab(type)}
+                                    disabled={countOf(type) === 0}
+                                    className={`flex-1 py-2 rounded-xl text-sm font-bold transition-colors disabled:opacity-40 ${replicationTab === type ? (type === 'expense' ? 'bg-red-50 text-red-600 ring-1 ring-red-200' : 'bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200') : 'bg-gray-50 text-gray-500 hover:bg-gray-100'}`}
+                                >
+                                    {type === 'expense' ? 'Despesas' : 'Receitas'} ({countOf(type)})
+                                </button>
+                            ))}
                         </div>
 
-                        <div className="flex-1 overflow-y-auto mb-4 border border-gray-100 rounded-xl">
-                            {replicationCandidates.map(t => {
-                                const isSelected = selectedReplicationIds.includes(t.id);
+                        <div className="flex justify-between items-center px-1 mb-2">
+                            <button onClick={toggleAllReplication} className="flex items-center gap-2 text-sm font-bold text-indigo-600 hover:text-indigo-800">
+                                {allSelected ? <><CheckSquare size={16} /> Desmarcar todos</> : <><Square size={16} /> Marcar todos</>}
+                            </button>
+                            <span className="text-[11px] text-gray-400">Itens já lançados neste mês vêm desmarcados</span>
+                        </div>
+
+                        <div className="flex-1 overflow-y-auto mb-4 border border-gray-100 rounded-xl divide-y divide-gray-50">
+                            {tabItems.map(i => (
+                                <div key={i.source.id} className={`p-3 flex flex-col sm:flex-row sm:items-center gap-2 sm:gap-3 transition-colors ${i.selected ? 'bg-indigo-50/50' : ''}`}>
+                                    <div className="flex items-center gap-3 min-w-0 flex-1 cursor-pointer" onClick={() => updateReplicationItem(i.source.id, { selected: !i.selected })}>
+                                        <div className={`w-5 h-5 rounded-md border flex items-center justify-center shrink-0 ${i.selected ? 'bg-indigo-600 border-indigo-600' : 'border-gray-300 bg-white'}`}>
+                                            {i.selected && <Check size={14} className="text-white" />}
+                                        </div>
+                                        <div className="min-w-0">
+                                            <div className="text-sm font-bold text-gray-800 truncate">{i.source.description}</div>
+                                            <div className="text-[11px] text-gray-500 truncate">
+                                                {i.source.category} • antes {formatCurrency(i.source.amount)}
+                                                {i.exists && <span className="ml-2 text-amber-600 font-bold">já lançado neste mês</span>}
+                                            </div>
+                                        </div>
+                                    </div>
+                                    <div className={`flex items-center gap-2 pl-8 sm:pl-0 ${i.selected ? '' : 'opacity-40 pointer-events-none'}`}>
+                                        <div className="flex items-center bg-white border border-gray-200 rounded-lg px-2 h-9">
+                                            <span className="text-xs text-gray-400 mr-1">R$</span>
+                                            <input
+                                                type="number" inputMode="decimal" step="0.01"
+                                                value={i.amount}
+                                                onChange={e => updateReplicationItem(i.source.id, { amount: e.target.value })}
+                                                className="w-20 text-sm font-bold text-gray-900 outline-none bg-transparent"
+                                            />
+                                        </div>
+                                        <div className="flex items-center bg-white border border-gray-200 rounded-lg px-2 h-9" title="Dia do mês">
+                                            <span className="text-xs text-gray-400 mr-1">dia</span>
+                                            <input
+                                                type="number" min={1} max={31}
+                                                value={i.day}
+                                                onChange={e => updateReplicationItem(i.source.id, { day: Math.min(31, Math.max(1, parseInt(e.target.value) || 1)) })}
+                                                className="w-9 text-sm font-bold text-gray-900 outline-none bg-transparent"
+                                            />
+                                        </div>
+                                        <button
+                                            onClick={() => updateReplicationItem(i.source.id, { makeFixed: !i.makeFixed })}
+                                            className={`h-9 px-2.5 rounded-lg text-[11px] font-bold flex items-center gap-1 border transition-colors ${i.makeFixed ? 'bg-emerald-600 text-white border-emerald-600' : 'bg-white text-gray-500 border-gray-200 hover:border-emerald-300'}`}
+                                            title="Repetir todo mês automaticamente"
+                                        >
+                                            <Repeat size={12} /> Fixo
+                                        </button>
+                                    </div>
+                                </div>
+                            ))}
+                        </div>
+
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-t border-gray-100 pt-4">
+                            <div className="text-xs text-gray-600 font-medium">
+                                {chosen.length} selecionado(s)
+                                {sumOf('expense') > 0 && <span className="ml-2 text-red-500 font-bold">− {formatCurrency(sumOf('expense'))}</span>}
+                                {sumOf('income') > 0 && <span className="ml-2 text-emerald-600 font-bold">+ {formatCurrency(sumOf('income'))}</span>}
+                            </div>
+                            <button
+                                onClick={confirmReplication}
+                                disabled={isReplicating || chosen.length === 0}
+                                className="bg-indigo-600 text-white px-6 py-3 rounded-xl font-bold text-sm shadow-lg shadow-indigo-500/30 hover:bg-indigo-700 disabled:opacity-50 flex items-center justify-center gap-2"
+                            >
+                                {isReplicating ? <Loader2 className="animate-spin" size={16} /> : <Copy size={16} />}
+                                Trazer {chosen.length || ''} para <span className="capitalize">{curLabel}</span>
+                            </button>
+                        </div>
+                    </div>
+                </div>
+                );
+            })()}
+
+            {/* Lançamentos fixos */}
+            {showRecurringManager && (
+                <div className="fixed inset-0 z-[60] bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
+                    <div className="bg-white w-full max-w-2xl rounded-3xl p-5 md:p-6 shadow-2xl flex flex-col max-h-[90vh] animate-in zoom-in-95">
+                        <div className="flex justify-between items-start mb-4">
+                            <div>
+                                <h3 className="text-xl font-bold text-gray-900 flex items-center gap-2"><Repeat size={20} className="text-emerald-600" /> Lançamentos fixos</h3>
+                                <p className="text-xs text-gray-500">Aparecem sozinhos todo mês como pendentes. Mudanças aqui valem para os próximos meses.</p>
+                            </div>
+                            <button onClick={() => { setShowRecurringManager(false); setRecurringDeleteId(null); }} className="p-2 bg-gray-100 rounded-full text-gray-500 hover:bg-gray-200"><X size={20} /></button>
+                        </div>
+
+                        <div className="flex-1 overflow-y-auto space-y-5">
+                            {recurrings.length === 0 && (
+                                <div className="text-center text-sm text-gray-400 py-10 px-6">
+                                    Nenhum fixo ainda. Para criar, marque <b>Repetir todo mês</b> num lançamento novo, ou use <b>Fixo</b> ao trazer do mês anterior.
+                                </div>
+                            )}
+                            {(['income', 'expense'] as const).map(type => {
+                                const list = recurrings.filter(r => r.type === type);
+                                if (list.length === 0) return null;
+                                const total = list.filter(r => r.active).reduce((a, r) => a + r.amount, 0);
                                 return (
-                                    <div 
-                                        key={t.id} 
-                                        onClick={() => toggleReplicationSelection(t.id)}
-                                        className={`flex items-center justify-between p-3 border-b border-gray-50 last:border-0 cursor-pointer transition-colors ${isSelected ? 'bg-indigo-50' : 'hover:bg-gray-50'}`}
-                                    >
-                                        <div className="flex items-center gap-3">
-                                            <div className={`w-5 h-5 rounded-md border flex items-center justify-center ${isSelected ? 'bg-indigo-600 border-indigo-600' : 'border-gray-300'}`}>
-                                                {isSelected && <CheckCircle size={14} className="text-white" />}
-                                            </div>
-                                            <div>
-                                                <div className="text-sm font-bold text-gray-800">{t.description}</div>
-                                                <div className="text-xs text-gray-500">{t.category} • {formatCurrency(t.amount)}</div>
-                                            </div>
+                                    <div key={type}>
+                                        <div className="flex justify-between items-center mb-2 px-1">
+                                            <span className={`text-xs font-bold uppercase tracking-wider ${type === 'income' ? 'text-emerald-600' : 'text-red-500'}`}>{type === 'income' ? 'Receitas fixas' : 'Despesas fixas'}</span>
+                                            <span className="text-xs font-bold text-gray-500">{formatCurrency(total)} / mês</span>
+                                        </div>
+                                        <div className="border border-gray-100 rounded-xl divide-y divide-gray-50">
+                                            {list.map(r => (
+                                                <div key={r.id} className={`p-3 flex flex-col sm:flex-row sm:items-center gap-2 sm:gap-3 ${r.active ? '' : 'bg-gray-50'}`}>
+                                                    <div className="min-w-0 flex-1">
+                                                        <input
+                                                            defaultValue={r.description}
+                                                            onBlur={e => { const v = e.target.value.trim(); if (v && v !== r.description) updateRecurring(r.id, { description: v }); }}
+                                                            className={`w-full text-sm font-bold outline-none bg-transparent ${r.active ? 'text-gray-800' : 'text-gray-400 line-through'}`}
+                                                        />
+                                                        <div className="text-[11px] text-gray-500 truncate">{r.category} • {r.paymentMethod}{!r.active && ' • pausado'}</div>
+                                                    </div>
+                                                    <div className="flex items-center gap-2">
+                                                        <div className="flex items-center bg-white border border-gray-200 rounded-lg px-2 h-9">
+                                                            <span className="text-xs text-gray-400 mr-1">R$</span>
+                                                            <input
+                                                                type="number" inputMode="decimal" step="0.01"
+                                                                defaultValue={r.amount}
+                                                                onBlur={e => { const v = Number(e.target.value); if (v > 0 && v !== r.amount) updateRecurring(r.id, { amount: v }); }}
+                                                                className="w-20 text-sm font-bold text-gray-900 outline-none bg-transparent"
+                                                            />
+                                                        </div>
+                                                        <div className="flex items-center bg-white border border-gray-200 rounded-lg px-2 h-9" title="Dia do mês">
+                                                            <span className="text-xs text-gray-400 mr-1">dia</span>
+                                                            <input
+                                                                type="number" min={1} max={31}
+                                                                defaultValue={r.dayOfMonth}
+                                                                onBlur={e => { const v = Math.min(31, Math.max(1, parseInt(e.target.value) || r.dayOfMonth)); if (v !== r.dayOfMonth) updateRecurring(r.id, { day_of_month: v }); }}
+                                                                className="w-9 text-sm font-bold text-gray-900 outline-none bg-transparent"
+                                                            />
+                                                        </div>
+                                                        <button
+                                                            onClick={() => updateRecurring(r.id, { active: !r.active })}
+                                                            className={`h-9 w-9 rounded-lg flex items-center justify-center border ${r.active ? 'border-gray-200 text-gray-500 hover:bg-gray-50' : 'border-emerald-200 text-emerald-600 bg-emerald-50'}`}
+                                                            title={r.active ? 'Pausar' : 'Retomar'}
+                                                        >
+                                                            {r.active ? <Pause size={14} /> : <Play size={14} />}
+                                                        </button>
+                                                        {recurringDeleteId === r.id ? (
+                                                            <button onClick={() => deleteRecurring(r.id)} className="h-9 px-2 rounded-lg bg-red-600 text-white text-[11px] font-bold">Excluir?</button>
+                                                        ) : (
+                                                            <button onClick={() => setRecurringDeleteId(r.id)} className="h-9 w-9 rounded-lg flex items-center justify-center border border-gray-200 text-red-500 hover:bg-red-50" title="Excluir fixo">
+                                                                <Trash2 size={14} />
+                                                            </button>
+                                                        )}
+                                                    </div>
+                                                </div>
+                                            ))}
                                         </div>
                                     </div>
                                 );
                             })}
                         </div>
-
-                        <div className="flex items-center justify-between border-t border-gray-100 pt-4">
-                            <div className="text-sm font-medium text-gray-600">
-                                {selectedReplicationIds.length} selecionado(s)
-                            </div>
-                            <button 
-                                onClick={confirmReplication}
-                                disabled={isReplicating || selectedReplicationIds.length === 0}
-                                className="bg-indigo-600 text-white px-6 py-3 rounded-xl font-bold text-sm shadow-lg shadow-indigo-500/30 hover:bg-indigo-700 disabled:opacity-50 flex items-center gap-2"
-                            >
-                                {isReplicating ? <Loader2 className="animate-spin" size={16} /> : <Copy size={16} />}
-                                Confirmar Cópia
-                            </button>
-                        </div>
+                        <p className="text-[11px] text-gray-400 mt-4">Excluir ou pausar um fixo não apaga os lançamentos que já foram feitos.</p>
                     </div>
                 </div>
             )}
@@ -1701,8 +1962,35 @@ export const FinanceDashboard: React.FC<FinanceDashboardProps> = ({ session, dem
                                 </div>
                             )}
 
+                             {/* Lançamento fixo - novos lançamentos (receita ou despesa) */}
+                             {!editingTransactionId && !demoMode && !isInstallment && (
+                                <div
+                                    onClick={() => setIsRecurring(!isRecurring)}
+                                    className={`border rounded-2xl p-3 cursor-pointer transition-colors ${isRecurring ? 'bg-emerald-50 border-emerald-200' : 'bg-gray-50 border-gray-200'}`}
+                                >
+                                    <div className="flex items-center gap-2 text-sm font-bold text-gray-700">
+                                        <div className={`w-5 h-5 rounded border flex items-center justify-center transition-colors ${isRecurring ? 'bg-emerald-600 border-emerald-600' : 'border-gray-400 bg-white'}`}>
+                                            {isRecurring && <Check size={14} className="text-white" />}
+                                        </div>
+                                        <Repeat size={14} className="text-emerald-600" /> Repetir todo mês (fixo)
+                                    </div>
+                                    {isRecurring && (
+                                        <p className="text-[11px] text-gray-500 mt-2 ml-7">
+                                            Vai aparecer todo mês no dia {Number((formData.date || '').slice(8, 10)) || 1}, como pendente. Você ajusta o valor do mês quando a conta chegar.
+                                        </p>
+                                    )}
+                                </div>
+                             )}
+
+                             {editingTransactionId && transactions.find(t => t.id === editingTransactionId)?.recurringId && (
+                                <div className="bg-emerald-50 border border-emerald-100 rounded-2xl p-3 text-[11px] text-emerald-800 flex gap-2">
+                                    <Repeat size={14} className="shrink-0 mt-0.5" />
+                                    <span>Lançamento fixo. Alterar aqui muda só este mês. Para mudar os próximos meses, use o botão <b>Fixos</b>.</span>
+                                </div>
+                             )}
+
                              {/* Parcelamento Option - Only for Expenses and New Transactions */}
-                             {formData.type === 'expense' && !editingTransactionId && (
+                             {formData.type === 'expense' && !editingTransactionId && !isRecurring && (
                                 <div className={`transition-all duration-300 overflow-hidden ${isInstallment ? 'bg-indigo-50 border-indigo-200' : 'bg-gray-50 border-gray-200'} border rounded-2xl`}>
                                     <div 
                                         className="flex items-center justify-between p-3 cursor-pointer"
