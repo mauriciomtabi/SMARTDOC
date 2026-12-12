@@ -334,9 +334,9 @@ export const NotesDashboard: React.FC<NotesDashboardProps> = ({ session }) => {
             });
             setModalMode('create');
             setShowModal(true);
-        } catch (err) {
+        } catch (err: any) {
             console.error(err);
-            showToast("Erro ao processar imagem.", "error");
+            showToast(err?.message || "Erro ao processar imagem.", "error");
         } finally {
             setStatus({ isProcessing: false, step: 'idle' });
             if (galleryInputRef.current) galleryInputRef.current.value = '';

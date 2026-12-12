@@ -206,9 +206,9 @@ export const Scanner: React.FC<ScannerProps> = ({ currentFolderId, folders, onSc
 
       onScanComplete(newDoc, file);
 
-    } catch (error) {
+    } catch (error: any) {
       console.error(error);
-      setStatus({ isProcessing: false, step: 'error', message: 'Falha na leitura neural.' });
+      setStatus({ isProcessing: false, step: 'error', message: error?.message || 'Falha na leitura neural.' });
     }
   };
 
