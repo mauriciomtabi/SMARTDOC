@@ -25,7 +25,8 @@ export interface SmartDocument {
   date: string; // ISO string from AI, formatted in UI
   summary: string;
   keyValues: Record<string, string | number>;
-  imageUrl: string;
+  imageUrl: string; // Link para exibir (temporário quando o arquivo está no Storage)
+  storagePath?: string; // Caminho do arquivo no bucket privado
   icon?: string; // New field for custom document icon
   isFavorite?: boolean;
   createdAt: number;

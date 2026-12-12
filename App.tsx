@@ -9,6 +9,7 @@ import { Auth } from './components/Auth';
 import { Onboarding, TourStep } from './components/Onboarding';
 import { BrandLogo } from './components/BrandLogo';
 import { supabase } from './services/supabase';
+import { pathFromUrl, canonicalUrl, uploadFile, signPaths, removeFile, fileKind } from './services/storage';
 import { Search, ChevronLeft, Calendar, Tag, Info, Trash2, Filter, FolderPlus, Download, FolderOpen, Settings, X, Check, ChevronDown, AlertTriangle, ZoomIn, ZoomOut, Maximize2, Move, FolderInput, Edit, Save, Camera, MoreVertical, LayoutGrid, LogOut, Loader2, Star, FileText, Paperclip, RotateCw, Minus, Plus, Expand, Smile, Scan, HelpCircle, Share2, MessageCircle, File } from 'lucide-react';
 import { v4 as uuidv4 } from 'uuid';
 
@@ -175,6 +176,13 @@ const App: React.FC = () => {
     }
   }, [session]);
 
+  // Os links dos arquivos expiram em 1 hora: renova antes disso enquanto o app está aberto
+  useEffect(() => {
+    if (!session) return;
+    const timer = setInterval(() => fetchData(), 45 * 60 * 1000);
+    return () => clearInterval(timer);
+  }, [session?.user?.id]);
+
   const checkOnboardingStatus = async () => {
     // 1. Check LocalStorage (Fastest check)
     const localHasSeen = localStorage.getItem('smartdoc_onboarding_completed');
@@ -278,7 +286,10 @@ const App: React.FC = () => {
 
       // --- MAPPING: Database (snake_case) to App (CamelCase) ---
       if (docsData) {
-        const mappedDocs: SmartDocument[] = docsData.map((d: any) => ({
+        const signed = await signPaths(docsData.map((d: any) => pathFromUrl(d.image_url) || ''));
+        const mappedDocs: SmartDocument[] = docsData.map((d: any) => {
+          const path = pathFromUrl(d.image_url);
+          return {
           id: d.id,
           folderId: d.folder_id,
           title: d.title,
@@ -286,11 +297,13 @@ const App: React.FC = () => {
           date: d.date,
           summary: d.summary,
           keyValues: d.key_values || {},
-          imageUrl: d.image_url,
+          imageUrl: (path && signed[path]) || d.image_url,
+          storagePath: path || undefined,
           icon: d.icon, // Mapping new field
           isFavorite: d.is_favorite || false,
           createdAt: d.created_at
-        }));
+        };
+        });
         setDocuments(mappedDocs);
       }
 
@@ -310,20 +323,7 @@ const App: React.FC = () => {
 
   // --- PERSISTENCE LOGIC (SUPABASE) ---
 
-  const uploadImage = async (file: File) => {
-    const fileExt = file.name.split('.').pop();
-    const fileName = `${Math.random()}.${fileExt}`;
-    const filePath = `${session.user.id}/${fileName}`;
-
-    const { error: uploadError } = await supabase.storage.from('documents').upload(filePath, file);
-
-    if (uploadError) {
-      throw uploadError;
-    }
-
-    const { data } = supabase.storage.from('documents').getPublicUrl(filePath);
-    return data.publicUrl;
-  };
+  const uploadImage = async (file: File) => uploadFile(session.user.id, file);
 
   const handleScanComplete = async (newDoc: SmartDocument, originalFile: File) => {
     let finalDoc = { ...newDoc, isFavorite: false };
@@ -366,10 +366,10 @@ const App: React.FC = () => {
     
     try {
       // 1. Upload Image
-      const publicUrl = await uploadImage(originalFile);
+      const uploaded = await uploadImage(originalFile);
       
       // Update local object
-      finalDoc = { ...finalDoc, imageUrl: publicUrl };
+      finalDoc = { ...finalDoc, imageUrl: uploaded.signed, storagePath: uploaded.path };
       setDocuments(prev => prev.map(d => d.id === finalDoc.id ? finalDoc : d));
       
       // 2. Save Metadata to DB
@@ -381,7 +381,7 @@ const App: React.FC = () => {
         date: finalDoc.date,
         summary: finalDoc.summary,
         key_values: finalDoc.keyValues,
-        image_url: publicUrl,
+        image_url: uploaded.canonical,
         icon: finalDoc.icon, // Save icon
         is_favorite: false,
         created_at: finalDoc.createdAt
@@ -400,7 +400,8 @@ const App: React.FC = () => {
             date: data.date,
             summary: data.summary,
             keyValues: data.key_values,
-            imageUrl: data.image_url,
+            imageUrl: uploaded.signed,
+            storagePath: uploaded.path,
             icon: data.icon, // Map icon back
             isFavorite: data.is_favorite,
             createdAt: data.created_at
@@ -444,13 +445,8 @@ const App: React.FC = () => {
         setSelectedDoc(null);
         setIsDeleteConfirmOpen(false);
 
-        if (selectedDoc.imageUrl.includes('supabase')) {
-           const pathParts = selectedDoc.imageUrl.split('/documents/');
-           if (pathParts.length > 1) {
-              const path = pathParts[1];
-              await supabase.storage.from('documents').remove([path]);
-           }
-        }
+        const path = selectedDoc.storagePath || pathFromUrl(selectedDoc.imageUrl);
+        if (path) await removeFile(path);
 
       } catch (error) {
         console.error("Error deleting doc:", error);
@@ -496,7 +492,7 @@ const App: React.FC = () => {
            date: updatedDoc.date,
            summary: updatedDoc.summary,
            key_values: updatedDoc.keyValues,
-           image_url: updatedDoc.imageUrl,
+           image_url: updatedDoc.storagePath ? canonicalUrl(updatedDoc.storagePath) : updatedDoc.imageUrl,
            icon: updatedDoc.icon, // Save custom icon
            is_favorite: updatedDoc.isFavorite
         };
@@ -533,8 +529,8 @@ const App: React.FC = () => {
     const file = e.target.files?.[0];
     if (file && editFormData && session) {
         try {
-           const publicUrl = await uploadImage(file);
-           setEditFormData({ ...editFormData, imageUrl: publicUrl });
+           const uploaded = await uploadImage(file);
+           setEditFormData({ ...editFormData, imageUrl: uploaded.signed, storagePath: uploaded.path });
         } catch(e) {
           alert("Erro ao fazer upload da nova imagem.");
         }
@@ -646,8 +642,9 @@ const App: React.FC = () => {
   };
 
   const handleDownload = (doc: SmartDocument) => {
-    const isPdf = doc.imageUrl.toLowerCase().endsWith('.pdf');
-    const isAudio = doc.imageUrl.toLowerCase().endsWith('.webm') || doc.imageUrl.toLowerCase().endsWith('.mp3');
+    const kind = fileKind(doc.storagePath || doc.imageUrl);
+    const isPdf = kind === 'pdf';
+    const isAudio = kind === 'audio';
     
     const link = document.createElement('a');
     link.href = doc.imageUrl;
@@ -674,12 +671,12 @@ const App: React.FC = () => {
         const blob = await response.blob();
         
         // 2. Determine File Properties
-        const isPdf = selectedDoc.imageUrl.toLowerCase().includes('.pdf');
+        const isPdf = fileKind(selectedDoc.storagePath || selectedDoc.imageUrl) === 'pdf';
         const filename = `${selectedDoc.title.replace(/[^a-z0-9]/gi, '_')}.${isPdf ? 'pdf' : 'jpg'}`;
         const mimeType = isPdf ? 'application/pdf' : 'image/jpeg';
 
         // 3. Create File Object
-        const file = new File([blob], filename, { type: mimeType });
+        const file = new window.File([blob], filename, { type: mimeType });
 
         // 4. Share using Navigator
         if (navigator.canShare && navigator.canShare({ files: [file] })) {
@@ -702,8 +699,9 @@ const App: React.FC = () => {
   };
 
   const getPseudoFilename = (doc: SmartDocument) => {
-      const isPdf = doc.imageUrl.toLowerCase().includes('.pdf');
-      const isAudio = doc.imageUrl.toLowerCase().includes('.webm');
+      const kind = fileKind(doc.storagePath || doc.imageUrl);
+      const isPdf = kind === 'pdf';
+      const isAudio = kind === 'audio';
       let ext = '.jpg';
       if(isPdf) ext = '.pdf';
       if(isAudio) ext = '.webm';
@@ -785,8 +783,8 @@ const App: React.FC = () => {
   const handleTouchEnd = () => { lastTouchDistance.current = null; handleDragEnd(); };
 
   // Helper to identify PDF/Audio
-  const isPdfDoc = (doc: SmartDocument | null) => doc?.imageUrl.toLowerCase().includes('.pdf');
-  const isAudioDoc = (doc: SmartDocument | null) => doc?.imageUrl.toLowerCase().includes('.webm') || doc?.imageUrl.toLowerCase().includes('.mp3');
+  const isPdfDoc = (doc: SmartDocument | null) => !!doc && fileKind(doc.storagePath || doc.imageUrl) === 'pdf';
+  const isAudioDoc = (doc: SmartDocument | null) => !!doc && fileKind(doc.storagePath || doc.imageUrl) === 'audio';
 
   // Zoom Helpers for Detail View
   const zoomIn = () => setDetailScale(prev => Math.min(prev + 10, 200));
