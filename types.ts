@@ -57,6 +57,7 @@ export interface Transaction {
   category: string;
   paymentMethod?: string; // New field: Pix, Credit Card, etc.
   installmentsInfo?: string; // New field: "1/10", "2/10", etc.
+  recurringId?: string; // Lançamento gerado a partir de um fixo
   date: string; // YYYY-MM-DD
   createdAt: number;
 }
